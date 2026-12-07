@@ -1,0 +1,188 @@
+name: Build & Auto-Release Portable EXE
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - "README.md"
+      - ".gitignore"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão opcional (ex: 1.1.0). Deixe vazio para incremento automático."
+        required: false
+        default: ""
+      changelog:
+        description: "Notas extras opcionais para o changelog"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Windows Portable EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Determine release version & changelog
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Read version declared in package.json
+          $pkgJson = Get-Content "package.json" -Raw | ConvertFrom-Json
+          $pkgVer = [version]$pkgJson.version
+
+          # Find latest semver tag vX.Y.Z
+          $tags = git tag --list "v*" --sort=-v:refname | Where-Object { $_ -match '^v(\d+)\.(\d+)\.(\d+)$' }
+          $prevTag = $tags | Select-Object -First 1
+
+          if ($env:INPUT_VERSION -and $env:INPUT_VERSION.Trim() -ne "") {
+            $clean = $env:INPUT_VERSION.Trim().TrimStart('v', 'V')
+            if ($clean -notmatch '^\d+\.\d+\.\d+$') {
+              throw "Versão inválida: $clean (use X.Y.Z)"
+            }
+            $nextVersion = $clean
+          } elseif (-not $prevTag) {
+            $nextVersion = $pkgJson.version
+          } else {
+            $prevVerStr = $prevTag.TrimStart('v', 'V')
+            $prevVer = [version]$prevVerStr
+            if ($pkgVer -gt $prevVer) {
+              $nextVersion = $pkgJson.version
+            } else {
+              $nextVersion = "$($prevVer.Major).$($prevVer.Minor).$($prevVer.Build + 1)"
+            }
+          }
+
+          $tagName = "v$nextVersion"
+          Write-Host "Previous tag: $prevTag"
+          Write-Host "Resolved release version: $nextVersion ($tagName)"
+
+          # Sync version into package.json, Cargo.toml and tauri.conf.json for this build
+          $pkgRaw = Get-Content "package.json" -Raw
+          $pkgRaw = [regex]::Replace($pkgRaw, '"version"\s*:\s*"[^"]+"', "`"version`": `"$nextVersion`"", 1)
+          Set-Content "package.json" -Value $pkgRaw -NoNewline -Encoding UTF8
+
+          $cargoRaw = Get-Content "src-tauri/Cargo.toml" -Raw
+          $cargoRaw = [regex]::Replace($cargoRaw, '(?m)^version\s*=\s*"[^"]+"', "version = `"$nextVersion`"", 1)
+          Set-Content "src-tauri/Cargo.toml" -Value $cargoRaw -NoNewline -Encoding UTF8
+
+          $tauriRaw = Get-Content "src-tauri/tauri.conf.json" -Raw
+          $tauriRaw = [regex]::Replace($tauriRaw, '"version"\s*:\s*"[^"]+"', "`"version`": `"$nextVersion`"", 1)
+          Set-Content "src-tauri/tauri.conf.json" -Value $tauriRaw -NoNewline -Encoding UTF8
+
+          # Build changelog from git commits since previous tag
+          if ($prevTag) {
+            $commits = git log "$prevTag..HEAD" --pretty=format:"- %s" --no-merges
+          } else {
+            $commits = git log -n 15 --pretty=format:"- %s" --no-merges
+          }
+
+          $notes = @()
+          if ($env:INPUT_CHANGELOG -and $env:INPUT_CHANGELOG.Trim() -ne "") {
+            $notes += $env:INPUT_CHANGELOG.Trim()
+            $notes += ""
+          }
+          $notes += "### Novidades e correções"
+          if ($commits) {
+            $notes += ($commits -split "`n" | Where-Object { $_.Trim() -ne "" })
+          } else {
+            $notes += "- Melhorias gerais e correções de estabilidade."
+          }
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          Set-Content -Path $notesPath -Value ($notes -join "`n") -Encoding UTF8
+
+          "version=$nextVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install frontend dependencies & build UI
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit tests
+        shell: pwsh
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Compile standalone portable EXE (clean MSVC build)
+        shell: pwsh
+        working-directory: src-tauri
+        env:
+          GRD_UPDATE_REPO: ${{ github.repository }}
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package portable EXE & SHA-256 checksum
+        shell: pwsh
+        run: |
+          $distDir = "release-dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $srcExe = "src-tauri/target/x86_64-pc-windows-msvc/release/grd-wasm-clean.exe"
+          $dstExe = Join-Path $distDir "GRD-WASM-Clean.exe"
+          Copy-Item -Path $srcExe -Destination $dstExe -Force
+
+          $hash = (Get-FileHash -Path $dstExe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path (Join-Path $distDir "SHA256SUMS.txt") -Value "$hash  GRD-WASM-Clean.exe" -Encoding ASCII
+
+          Write-Host "Built $dstExe ($((Get-Item $dstExe).Length) bytes) SHA256=$hash"
+
+      - name: Create Git tag & publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          NOTES_PATH: ${{ steps.meta.outputs.notes_path }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if (-not (git tag --list $env:TAG_NAME)) {
+            git tag -a $env:TAG_NAME -m "Release $env:TAG_NAME"
+            git push origin $env:TAG_NAME
+          }
+
+          gh release create $env:TAG_NAME `
+            "release-dist/GRD-WASM-Clean.exe" `
+            "release-dist/SHA256SUMS.txt" `
+            --title "GRD WASM Clean $env:TAG_NAME" `
+            --notes-file $env:NOTES_PATH `
+            --latest
