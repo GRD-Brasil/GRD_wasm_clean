@@ -27,6 +27,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_Storage_FileSystem",
 ] }
 
+[features]
+# Enables embedded production frontend assets (../dist) instead of devUrl (localhost:1420)
+custom-protocol = ["tauri/custom-protocol"]
+
 [profile.release]
 # Standard clean MSVC release settings (no UPX or custom packers that trigger antivirus heuristics)
 opt-level = 3

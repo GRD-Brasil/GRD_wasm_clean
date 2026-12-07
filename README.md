@@ -20,7 +20,13 @@ npm install
 npm run build
 cd src-tauri
 cargo test
-cargo build --release
+cargo build --release --features custom-protocol
+```
+
+Ou diretamente pelo Tauri CLI:
+
+```powershell
+npm run build:exe
 ```
 
 O executável portátil final será gerado em `src-tauri\target\release\grd-wasm-clean.exe`.

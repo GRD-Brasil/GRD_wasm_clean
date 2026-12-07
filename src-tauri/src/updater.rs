@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-const DEFAULT_UPDATE_REPO: &str = "GordelaG/GRD_wasm_clean";
+const DEFAULT_UPDATE_REPO: &str = "GRD-Brasil/GRD_wasm_clean";
 
 pub fn update_repo() -> &'static str {
     match option_env!("GRD_UPDATE_REPO") {
@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn validates_only_official_github_urls() {
         assert!(validate_github_download_url(
-            "https://github.com/GordelaG/GRD_wasm_clean/releases/download/v1.0.1/GRD-WASM-Clean.exe"
+            "https://github.com/GRD-Brasil/GRD_wasm_clean/releases/download/v1.0.1/GRD-WASM-Clean.exe"
         )
         .is_ok());
         assert!(validate_github_download_url("http://evil.example/foo.exe").is_err());
